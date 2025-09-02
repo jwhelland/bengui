@@ -1,0 +1,9 @@
+[workspace]
+members = ["engine", "ui"]
+resolver = "2"
+
+[workspace.package]
+edition = "2024"
+
+[workspace.dependencies]
+bevy = { version = "0.16.1", features = ["bevy_remote"] }
