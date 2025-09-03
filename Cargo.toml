@@ -1,9 +1,13 @@
 [workspace]
-members = ["engine", "ui"]
+members = ["engine", "ui", "protocol"]
 resolver = "2"
 
 [workspace.package]
 edition = "2024"
 
 [workspace.dependencies]
-bevy = { version = "0.16.1", features = ["bevy_remote"] }
+bevy = { version = "0.16.1" }
+serde = { version = "1", features = ["derive"] }
+bincode = "1"
+bevy_renet = { git = "https://github.com/lucaspoffo/renet", package = "bevy_renet" }
+renet_netcode = { git = "https://github.com/lucaspoffo/renet", package = "renet_netcode" }

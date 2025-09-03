@@ -1,33 +1,15 @@
 use bevy::prelude::*;
-use bevy::time::{Timer, TimerMode};
+use bevy_renet::RenetClientPlugin;
+use bevy_renet::netcode::NetcodeClientPlugin;
+use bevy_renet::renet::{ConnectionConfig, DefaultChannel, RenetClient};
+use protocol::{ClientCommand, PROTOCOL_ID, SERVER_ADDR, ServerMessage, decode, encode};
+use renet_netcode::{ClientAuthentication, NetcodeClientTransport};
 use std::collections::HashMap;
-use std::sync::Arc;
-use tokio::runtime::Runtime;
-use tokio::sync::mpsc::error::TryRecvError;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-
-#[derive(Resource, Clone)]
-struct TokioRuntime(Arc<Runtime>);
-
-#[derive(Resource, Clone)]
-struct ReqClient(reqwest::Client);
-
-#[derive(Resource, Clone)]
-struct RemoteConfig {
-    base_url: String,
-}
+use std::net::UdpSocket;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Resource, Default)]
 struct RemotePositions(HashMap<u32, Vec2>);
-
-#[derive(Resource)]
-struct PollTimer(Timer);
-
-#[derive(Resource, Clone)]
-struct UpdatesTx(UnboundedSender<Vec<(u32, Vec2)>>);
-
-#[derive(Resource)]
-struct UpdatesRx(UnboundedReceiver<Vec<(u32, Vec2)>>);
 
 #[derive(Component)]
 struct RemoteSprite {
@@ -35,84 +17,52 @@ struct RemoteSprite {
 }
 
 fn setup(mut commands: Commands) {
-    // 2D camera (0.16+: Camera2d is a component)
+    // Camera
     commands.spawn((Camera2d, Camera::default(), Transform::default()));
 
-    // Async runtime + networking resources
-    let rt = Runtime::new().expect("create tokio runtime");
-    let (tx, rx) = unbounded_channel();
+    // Renet client + transport
+    let client = RenetClient::new(ConnectionConfig::default());
+    commands.insert_resource(client);
 
-    commands.insert_resource(TokioRuntime(Arc::new(rt)));
-    commands.insert_resource(ReqClient(reqwest::Client::new()));
-    commands.insert_resource(RemoteConfig {
-        base_url: "http://127.0.0.1:9000".to_string(),
-    });
-    commands.insert_resource(UpdatesTx(tx));
-    commands.insert_resource(UpdatesRx(rx));
+    let authentication = ClientAuthentication::Unsecure {
+        server_addr: SERVER_ADDR.parse().expect("valid server addr"),
+        client_id: 0,
+        user_data: None,
+        protocol_id: PROTOCOL_ID,
+    };
+    let socket = UdpSocket::bind("127.0.0.1:0").expect("bind udp");
+    let current_time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let transport =
+        NetcodeClientTransport::new(current_time, authentication, socket).expect("transport");
+    commands.insert_resource(transport);
+
     commands.insert_resource(RemotePositions::default());
-    commands.insert_resource(PollTimer(Timer::from_seconds(0.25, TimerMode::Repeating)));
 }
 
-// Periodically poll the engine's bevy_remote HTTP endpoint for positions
-fn poll_engine_positions(
-    time: Res<Time>,
-    mut timer: ResMut<PollTimer>,
-    rt: Res<TokioRuntime>,
-    client: Res<ReqClient>,
-    config: Res<RemoteConfig>,
-    tx: Res<UpdatesTx>,
-) {
-    timer.0.tick(time.delta());
-    if !timer.0.just_finished() {
-        return;
-    }
-
-    let client = client.0.clone();
-    let url = format!("{}/", config.base_url.trim_end_matches('/'));
-    let tx = tx.0.clone();
-
-    rt.0.spawn(async move {
-        let body = serde_json::json!({
-            "jsonrpc": "2.0",
-            "method": "demo/list_positions",
-            "id": 1,
-            "params": null
-        });
-
-        if let Ok(resp) = client.post(url).json(&body).send().await {
-            if let Ok(val) = resp.json::<serde_json::Value>().await {
-                let mut out: Vec<(u32, Vec2)> = Vec::new();
-                if let Some(arr) = val.get("result").and_then(|r| r.as_array()) {
-                    for item in arr {
-                        let eid = item.get("entity").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                        let pos = item
-                            .get("pos")
-                            .and_then(|p| p.as_array())
-                            .cloned()
-                            .unwrap_or_default();
-                        let x = pos.get(0).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-                        let y = pos.get(1).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
-                        out.push((eid, Vec2::new(x, y)));
-                    }
-                }
-                let _ = tx.send(out);
-            }
-        }
-    });
-}
-
-// Drain async updates into a resource
-fn apply_remote_updates(mut rx: ResMut<UpdatesRx>, mut positions: ResMut<RemotePositions>) {
-    loop {
-        match rx.0.try_recv() {
-            Ok(list) => {
+// Receive server->client position updates (Unreliable)
+fn receive_positions(mut client: ResMut<RenetClient>, mut positions: ResMut<RemotePositions>) {
+    while let Some(bytes) = client.receive_message(DefaultChannel::Unreliable) {
+        if let Some(msg) = decode::<ServerMessage>(&bytes) {
+            if let ServerMessage::PositionUpdate(list) = msg {
                 for (id, p) in list {
-                    positions.0.insert(id, p);
+                    positions.0.insert(id, Vec2::new(p[0], p[1]));
                 }
             }
-            Err(TryRecvError::Empty) => break,
-            Err(TryRecvError::Disconnected) => break,
         }
+    }
+}
+
+// Optional: send a reliable control command when Space is pressed
+fn send_control(
+    kb: Res<ButtonInput<KeyCode>>,
+    mut client: ResMut<RenetClient>,
+    mut toggle: Local<bool>,
+) {
+    if kb.just_pressed(KeyCode::Space) {
+        *toggle = !*toggle;
+        let vel = if *toggle { [2.0, 0.0] } else { [-2.0, 0.0] };
+        let cmd = ClientCommand::SetVelocity { entity_id: 0, vel };
+        client.send_message(DefaultChannel::ReliableOrdered, encode(&cmd));
     }
 }
 
@@ -146,11 +96,8 @@ fn sync_sprites(
 
 fn main() {
     App::new()
-        .add_plugins((DefaultPlugins,))
+        .add_plugins((DefaultPlugins, RenetClientPlugin, NetcodeClientPlugin))
         .add_systems(Startup, setup)
-        .add_systems(
-            Update,
-            (poll_engine_positions, apply_remote_updates, sync_sprites),
-        )
+        .add_systems(Update, (receive_positions, send_control, sync_sprites))
         .run();
 }

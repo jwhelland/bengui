@@ -1,17 +1,17 @@
 use bevy::app::ScheduleRunnerPlugin;
 use bevy::prelude::*;
-use bevy::remote::http::RemoteHttpPlugin;
-use bevy::remote::{BrpError, RemotePlugin};
-use serde_json::{Value, json};
-use std::net::Ipv4Addr;
-use std::time::Duration;
+use bevy_renet::RenetServerPlugin;
+use bevy_renet::netcode::NetcodeServerPlugin;
+use bevy_renet::renet::{ConnectionConfig, DefaultChannel, RenetServer, ServerEvent};
+use protocol::{ClientCommand, PROTOCOL_ID, SERVER_ADDR, ServerMessage, decode, encode};
+use renet_netcode::{NetcodeServerTransport, ServerAuthentication, ServerConfig};
+use std::net::UdpSocket;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-#[derive(Component, Reflect, Debug, Default, Clone, Copy)]
-#[reflect(Component)]
+#[derive(Component, Debug, Default, Clone, Copy)]
 struct Position(Vec2);
 
-#[derive(Component, Reflect, Debug, Default, Clone, Copy)]
-#[reflect(Component)]
+#[derive(Component, Debug, Default, Clone, Copy)]
 struct Velocity(Vec2);
 
 fn spawn(mut commands: Commands) {
@@ -37,36 +37,84 @@ fn log_positions(q: Query<&Position>) {
     println!("Positions: [{}]", positions.join(" | "));
 }
 
-// Custom bevy_remote method: "demo/list_positions"
-fn list_positions(_: In<Option<Value>>, world: &mut World) -> Result<Value, BrpError> {
-    let mut items = Vec::new();
-    let mut q = world.query::<(Entity, &Position)>();
-    for (e, p) in q.iter(world) {
-        items.push(json!({
-            "entity": e.index(),
-            "pos": [p.0.x, p.0.y]
-        }));
+fn handle_server_events(mut events: EventReader<ServerEvent>) {
+    for event in events.read() {
+        match event {
+            ServerEvent::ClientConnected { client_id } => {
+                info!("Client {client_id} connected");
+            }
+            ServerEvent::ClientDisconnected { client_id, reason } => {
+                info!("Client {client_id} disconnected: {reason}");
+            }
+        }
     }
-    Ok(Value::Array(items))
+}
+
+fn receive_client_commands(mut server: ResMut<RenetServer>, mut q: Query<(Entity, &mut Velocity)>) {
+    for client_id in server.clients_id() {
+        while let Some(bytes) = server.receive_message(client_id, DefaultChannel::ReliableOrdered) {
+            if let Some(cmd) = decode::<ClientCommand>(&bytes) {
+                match cmd {
+                    ClientCommand::SetVelocity { entity_id, vel } => {
+                        for (e, mut v) in &mut q {
+                            if e.index() == entity_id {
+                                v.0 = Vec2::new(vel[0], vel[1]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn broadcast_positions(mut server: ResMut<RenetServer>, q: Query<(Entity, &Position)>) {
+    let list: Vec<(u32, [f32; 2])> = q.iter().map(|(e, p)| (e.index(), [p.0.x, p.0.y])).collect();
+    let msg = ServerMessage::PositionUpdate(list);
+    let bytes = encode(&msg);
+    server.broadcast_message(DefaultChannel::Unreliable, bytes);
 }
 
 fn main() {
-    App::new()
-        .add_plugins((
-            // MinimalPlugins already includes ScheduleRunnerPlugin; configure it via `.set(...)`
-            MinimalPlugins.set(ScheduleRunnerPlugin::run_loop(Duration::from_secs_f64(
-                1.0 / 60.0,
-            ))),
-            // Bevy Remote with a custom method for positions, exposed over HTTP on 127.0.0.1:9000
-            RemotePlugin::default().with_method("demo/list_positions", list_positions),
-            RemoteHttpPlugin::default()
-                .with_address(Ipv4Addr::new(127, 0, 0, 1))
-                .with_port(9000),
-        ))
-        .add_systems(Startup, spawn)
-        .add_systems(Update, (integrate, log_positions))
-        // Register custom component types for reflection-based remote access
-        .register_type::<Position>()
-        .register_type::<Velocity>()
+    let mut app = App::new();
+
+    // Core + networking plugins
+    app.add_plugins((
+        MinimalPlugins.set(ScheduleRunnerPlugin::run_loop(Duration::from_secs_f64(
+            1.0 / 60.0,
+        ))),
+        RenetServerPlugin,
+        NetcodeServerPlugin,
+    ));
+
+    // Renet server resource
+    let server = RenetServer::new(ConnectionConfig::default());
+    app.insert_resource(server);
+
+    // Netcode transport resource
+    let server_addr = SERVER_ADDR.parse().expect("valid server addr");
+    let socket = UdpSocket::bind(server_addr).expect("bind udp");
+    let server_config = ServerConfig {
+        current_time: SystemTime::now().duration_since(UNIX_EPOCH).unwrap(),
+        max_clients: 64,
+        protocol_id: PROTOCOL_ID,
+        public_addresses: vec![server_addr],
+        authentication: ServerAuthentication::Unsecure,
+    };
+    let transport = NetcodeServerTransport::new(server_config, socket).expect("transport");
+    app.insert_resource(transport);
+
+    // Gameplay systems
+    app.add_systems(Startup, spawn)
+        .add_systems(
+            Update,
+            (
+                integrate,
+                log_positions,
+                handle_server_events,
+                receive_client_commands,
+                broadcast_positions,
+            ),
+        )
         .run();
 }
