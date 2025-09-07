@@ -1,9 +1,12 @@
 [workspace]
-members = ["engine", "ui"]
+members = ["engine", "ui", "protocol"]
 resolver = "2"
 
 [workspace.package]
 edition = "2024"
 
 [workspace.dependencies]
-bevy = { version = "0.16.1", features = ["bevy_remote"] }
+bevy = { version = "0.16", default-features = false, features = ["bevy_log"] }
+bevy_replicon = { version = "0.34.0", default-features = false }
+bevy_replicon_renet = { git = "https://github.com/simgine/bevy_replicon_renet.git" }
+serde = { version = "1", features = ["derive"] }

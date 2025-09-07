@@ -1,24 +1,34 @@
 use bevy::app::ScheduleRunnerPlugin;
 use bevy::prelude::*;
-use bevy::remote::http::RemoteHttpPlugin;
-use bevy::remote::{BrpError, RemotePlugin};
-use serde_json::{Value, json};
-use std::net::Ipv4Addr;
-use std::time::Duration;
+use bevy_replicon::prelude::*;
+use bevy_replicon_renet::{
+    RenetChannelsExt, RepliconRenetPlugins,
+    netcode::{NetcodeServerTransport, ServerAuthentication, ServerConfig},
+    renet::{ConnectionConfig, RenetServer},
+};
+use protocol::{register_protocol, Position, NetworkId};
+use std::{net::UdpSocket, time::{Duration, SystemTime}};
 
-#[derive(Component, Reflect, Debug, Default, Clone, Copy)]
-#[reflect(Component)]
-struct Position(Vec2);
+const PROTOCOL_ID: u64 = 0;
 
-#[derive(Component, Reflect, Debug, Default, Clone, Copy)]
-#[reflect(Component)]
+#[derive(Component, Debug, Default, Clone, Copy)]
 struct Velocity(Vec2);
 
 fn spawn(mut commands: Commands) {
-    commands.spawn((Position(Vec2::new(0.0, 0.0)), Velocity(Vec2::new(1.0, 0.5))));
+    // Entity 1 with NetworkId 1 - marked for replication
     commands.spawn((
-        Position(Vec2::new(5.0, -2.0)),
-        Velocity(Vec2::new(-0.5, 1.0)),
+        Position(Vec2::new(100.0, 100.0)), // Start in visible screen area
+        Velocity(Vec2::new(10.0, 5.0)),    // Slower movement - pixels per second
+        NetworkId(1),
+        Replicated,
+    ));
+    
+    // Entity 2 with NetworkId 2 - marked for replication
+    commands.spawn((
+        Position(Vec2::new(300.0, 200.0)), // Start in visible screen area
+        Velocity(Vec2::new(-5.0, 10.0)),   // Slower movement - pixels per second
+        NetworkId(2),
+        Replicated,
     ));
 }
 
@@ -37,36 +47,47 @@ fn log_positions(q: Query<&Position>) {
     println!("Positions: [{}]", positions.join(" | "));
 }
 
-// Custom bevy_remote method: "demo/list_positions"
-fn list_positions(_: In<Option<Value>>, world: &mut World) -> Result<Value, BrpError> {
-    let mut items = Vec::new();
-    let mut q = world.query::<(Entity, &Position)>();
-    for (e, p) in q.iter(world) {
-        items.push(json!({
-            "entity": e.index(),
-            "pos": [p.0.x, p.0.y]
-        }));
-    }
-    Ok(Value::Array(items))
+fn setup_server(mut commands: Commands, channels: Res<RepliconChannels>) {
+    let current_time = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap();
+    let server_addr = "127.0.0.1:5000".parse().unwrap();
+    let socket = UdpSocket::bind(server_addr).unwrap();
+    
+    let server_config = ServerConfig {
+        current_time,
+        max_clients: 10,
+        protocol_id: PROTOCOL_ID,
+        authentication: ServerAuthentication::Unsecure,
+        public_addresses: vec![server_addr],
+    };
+    
+    let server = RenetServer::new(ConnectionConfig {
+        server_channels_config: channels.server_configs(),
+        client_channels_config: channels.client_configs(),
+        ..Default::default()
+    });
+
+    let transport = NetcodeServerTransport::new(server_config, socket).unwrap();
+    
+    commands.insert_resource(server);
+    commands.insert_resource(transport);
 }
 
 fn main() {
-    App::new()
-        .add_plugins((
-            // MinimalPlugins already includes ScheduleRunnerPlugin; configure it via `.set(...)`
+    let mut app = App::new();
+    
+    app.add_plugins((
             MinimalPlugins.set(ScheduleRunnerPlugin::run_loop(Duration::from_secs_f64(
                 1.0 / 60.0,
             ))),
-            // Bevy Remote with a custom method for positions, exposed over HTTP on 127.0.0.1:9000
-            RemotePlugin::default().with_method("demo/list_positions", list_positions),
-            RemoteHttpPlugin::default()
-                .with_address(Ipv4Addr::new(127, 0, 0, 1))
-                .with_port(9000),
+            RepliconPlugins,
+            RepliconRenetPlugins,
         ))
-        .add_systems(Startup, spawn)
-        .add_systems(Update, (integrate, log_positions))
-        // Register custom component types for reflection-based remote access
-        .register_type::<Position>()
-        .register_type::<Velocity>()
-        .run();
+        .add_systems(Startup, (setup_server, spawn).chain())
+        .add_systems(Update, (integrate, log_positions));
+    
+    register_protocol(&mut app);
+    
+    println!("Starting bevy_replicon server on 127.0.0.1:5000...");
+    app.run();
 }
+
